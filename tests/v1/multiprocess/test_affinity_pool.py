@@ -246,3 +246,37 @@ def test_shutdown_no_wait():
     pool.submit(lambda: time.sleep(0.5), affinity_key=0)
     # Should return immediately without waiting
     pool.shutdown(wait=False)
+
+
+def test_timing_logs_queue_wait_and_run_time_per_handler(monkeypatch):
+    """A task queued behind a slow one shows the wait; the slow one its run."""
+    # Standard
+    from unittest.mock import patch
+
+    # First Party
+    from lmcache.v1.multiprocess import affinity_pool
+
+    monkeypatch.setattr(affinity_pool, "_task_times", affinity_pool._TaskTimes())
+    monkeypatch.setattr(affinity_pool, "_TIMING_INTERVAL_S", 0.0)
+    pool = AffinityThreadPool(max_workers=1, thread_name_prefix="timing")
+
+    def slow() -> None:
+        time.sleep(0.2)
+
+    def quick() -> None:
+        pass
+
+    with patch.object(affinity_pool.logger, "info") as mock_info:
+        first = pool.submit(slow, affinity_key=1)
+        second = pool.submit(quick, affinity_key=1)
+        first.result(timeout=5)
+        second.result(timeout=5)
+        pool.shutdown()
+    reports = {
+        c.args[1]: c.args[2:]
+        for c in mock_info.call_args_list
+        if c.args[0].startswith("AFFINITY_TIMING")
+    }
+    # (n, wait p50, p90, p99, max, run p50, p90, p99, max), in milliseconds.
+    assert reports["slow"][5] >= 150
+    assert reports["quick"][1] >= 150

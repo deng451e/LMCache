@@ -12,8 +12,10 @@ for per-instance locks on the shared temporary GPU buffer.
 
 # Standard
 from concurrent.futures import Future
+import os
 import queue
 import threading
+import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -22,6 +24,52 @@ logger = init_logger(__name__)
 
 # Sentinel object to signal worker shutdown
 _SHUTDOWN = object()
+
+# Benchmark instrumentation: set LMCACHE_AFFINITY_TIMING=1 to log, per handler,
+# how long tasks waited in the queue and how long they ran.
+_TIMING = os.environ.get("LMCACHE_AFFINITY_TIMING") == "1"
+_TIMING_INTERVAL_S = float(os.environ.get("LMCACHE_AFFINITY_TIMING_INTERVAL", "10"))
+
+
+class _TaskTimes:
+    """Queue wait and run time per handler name, logged and reset each interval."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._samples: dict[str, tuple[list[float], list[float]]] = {}
+        self._last_report = time.monotonic()
+
+    def add(self, name: str, wait_s: float, run_s: float) -> None:
+        """Record one task, and log every interval."""
+        with self._lock:
+            waits, runs = self._samples.setdefault(name, ([], []))
+            waits.append(wait_s)
+            runs.append(run_s)
+            now = time.monotonic()
+            if now - self._last_report < _TIMING_INTERVAL_S:
+                return
+            samples, self._samples = self._samples, {}
+            self._last_report = now
+        for name, (waits, runs) in sorted(samples.items()):
+            logger.info(
+                "AFFINITY_TIMING %s n=%d wait_ms p50=%.2f p90=%.2f p99=%.2f "
+                "max=%.2f run_ms p50=%.2f p90=%.2f p99=%.2f max=%.2f",
+                name,
+                len(waits),
+                *_percentiles_ms(waits),
+                *_percentiles_ms(runs),
+            )
+
+
+def _percentiles_ms(values: list[float]) -> tuple[float, float, float, float]:
+    ordered = sorted(values)
+    last = len(ordered) - 1
+    return tuple(  # type: ignore[return-value]
+        ordered[min(last, int(q * len(ordered)))] * 1000 for q in (0.5, 0.9, 0.99)
+    ) + (ordered[last] * 1000,)
+
+
+_task_times = _TaskTimes() if _TIMING else None
 
 
 class AffinityThreadPool:
@@ -77,13 +125,20 @@ class AffinityThreadPool:
             item = q.get()
             if item is _SHUTDOWN:
                 break
-            future, fn, args, kwargs = item
+            future, fn, args, kwargs, queued_at = item
             if future.set_running_or_notify_cancel():
+                started_at = time.monotonic()
                 try:
                     result = fn(*args, **kwargs)
                     future.set_result(result)
                 except BaseException as exc:
                     future.set_exception(exc)
+                if _task_times is not None:
+                    _task_times.add(
+                        getattr(fn, "__name__", type(fn).__name__),
+                        started_at - queued_at,
+                        time.monotonic() - started_at,
+                    )
 
     # ------------------------------------------------------------------
     # Routing
@@ -138,7 +193,7 @@ class AffinityThreadPool:
         """
         future: Future = Future()
         slot = self._slot_for_key(affinity_key)
-        self._queues[slot].put((future, fn, args, kwargs))
+        self._queues[slot].put((future, fn, args, kwargs, time.monotonic()))
         return future
 
     def shutdown(self, wait: bool = True) -> None:
