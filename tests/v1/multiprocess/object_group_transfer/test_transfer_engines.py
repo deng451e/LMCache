@@ -4,7 +4,6 @@ and the copy path of each run. Copy paths are stubbed, so no CUDA build is
 needed."""
 
 # Standard
-from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 # Third Party
@@ -143,9 +142,7 @@ def test_an_l1_with_unmapped_tags_selects_no_engine():
     "unified, expected",
     [(True, engines.FileDmaContext), (False, engines.FileGpuDmaContext)],
 )
-def test_files_go_to_gpu_staging_without_unified_memory(
-    monkeypatch, unified, expected
-):
+def test_files_go_to_gpu_staging_without_unified_memory(monkeypatch, unified, expected):
     spec = MagicMock(has_unified_memory=lambda device: unified)
     monkeypatch.setattr(engines, "get_device_spec", lambda device_type: spec)
     monkeypatch.setattr(engines.FileGpuDmaContext, "__init__", lambda *args: None)

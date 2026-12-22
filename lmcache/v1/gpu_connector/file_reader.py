@@ -7,7 +7,7 @@ Prototype of docs/design/v1/multiprocess/object_group_transfer/file_dma.md.
 # Standard
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 import ctypes
 import os
 import threading
@@ -19,6 +19,10 @@ import torch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.gpu_connector.gds_backends.cufile import Backend
 from lmcache.v1.memory_management import PendingRead
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.gpu_connector.remote_file_reader import RemoteFileReader
 
 logger = init_logger(__name__)
 
@@ -36,7 +40,7 @@ class FileTarget(NamedTuple):
     offset: int
 
 
-class _Read(PendingRead):
+class PiecesRead(PendingRead):
     """Done when every piece is."""
 
     def __init__(self, pieces: "list[Future[None]]") -> None:
@@ -177,10 +181,16 @@ class CuFileReader:
                 self._pool.submit(self._read, file, target.path, *piece)
                 for piece in pieces
             ]
-        return _Read(futures)
+        return PiecesRead(futures)
 
     def _read(
-        self, file: _File, path: str, part: torch.Tensor, start: int, pos: int, size: int
+        self,
+        file: _File,
+        path: str,
+        part: torch.Tensor,
+        start: int,
+        pos: int,
+        size: int,
     ) -> None:
         # Third Party
         from cufile.bindings import cuFileRead
@@ -197,14 +207,31 @@ class CuFileReader:
             file.piece_done()
 
 
-_reader: CuFileReader | None = None
+_reader: "CuFileReader | RemoteFileReader | None" = None
 _reader_lock = threading.Lock()
 
 
-def get_gpu_file_reader() -> CuFileReader:
-    """Return the process's reader, made on first use."""
+def get_gpu_file_reader() -> "CuFileReader | RemoteFileReader":
+    """Return the process's reader, made on first use.
+
+    LMCACHE_FILE_SERVER=host:port selects the RDMA file server.
+    """
     global _reader
     with _reader_lock:
         if _reader is None:
-            _reader = CuFileReader()
+            server = os.environ.get("LMCACHE_FILE_SERVER")
+            if server:
+                # First Party
+                from lmcache.v1.gpu_connector.remote_file_reader import (
+                    RemoteFileReader,
+                )
+
+                host, port = server.rsplit(":", 1)
+                _reader = RemoteFileReader(
+                    host,
+                    int(port),
+                    through_host=bool(os.environ.get("LMCACHE_FILE_THROUGH_HOST")),
+                )
+            else:
+                _reader = CuFileReader()
         return _reader

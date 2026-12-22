@@ -43,7 +43,6 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2TaskId,
 )
 from lmcache.v1.gpu_connector.file_reader import (
-    CuFileReader,
     FileTarget,
     get_gpu_file_reader,
 )
@@ -630,7 +629,7 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
 
     def _read_to_gpu(
         self,
-        reader: CuFileReader,
+        reader: Any,
         region_id: int,
         targets: Sequence[tuple[BorrowedMemoryObj, int]],
     ) -> PendingRead:
